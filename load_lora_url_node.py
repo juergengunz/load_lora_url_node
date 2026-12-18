@@ -1,4 +1,5 @@
 import os
+import re
 import hashlib
 import time
 import requests
@@ -29,6 +30,8 @@ class LoadLoraFromURL:
             },
             "optional": {
                 "on_failure": (["abort_workflow", "continue_without_lora"],),
+                # Block indices to leave out, e.g. "0-4,29-33". Empty applies the whole LoRA.
+                "exclude_blocks": ("STRING", {"default": ""}),
             }
         }
 
@@ -115,13 +118,44 @@ class LoadLoraFromURL:
 
         return local_path
 
-    def load_lora(self, url, model, strength, on_failure="abort_workflow"):
+    BLOCK_KEY = re.compile(r"(?:^|\.)(?:layers|blocks|double_blocks|single_blocks|transformer_blocks)\.(\d+)\.")
+
+    @staticmethod
+    def parse_blocks(spec):
+        """Parse "0-4,29-33" into a set of block indices."""
+        blocks = set()
+        for part in (spec or "").replace(" ", "").split(","):
+            if not part:
+                continue
+            if "-" in part:
+                start, end = part.split("-", 1)
+                blocks.update(range(int(start), int(end) + 1))
+            else:
+                blocks.add(int(part))
+        return blocks
+
+    @classmethod
+    def filter_blocks(cls, lora, exclude):
+        """Drop every LoRA tensor that belongs to an excluded block."""
+        if not exclude:
+            return lora
+        kept = {}
+        for key, value in lora.items():
+            match = cls.BLOCK_KEY.search(key)
+            if match and int(match.group(1)) in exclude:
+                continue
+            kept[key] = value
+        print(f"LoRA block filter: excluded blocks {sorted(exclude)}, kept {len(kept)} of {len(lora)} tensors")
+        return kept
+
+    def load_lora(self, url, model, strength, on_failure="abort_workflow", exclude_blocks=""):
         try:
             # Download or get cached file
             lora_path = self.download_if_needed(url)
             
             # Load the LoRA using ComfyUI's built-in functions
             lora = comfy.utils.load_torch_file(lora_path)
+            lora = self.filter_blocks(lora, self.parse_blocks(exclude_blocks))
             model_lora, _ = comfy.sd.load_lora_for_models(
                 model, None, lora, strength, 0
             )
